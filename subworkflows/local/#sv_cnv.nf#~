@@ -1,0 +1,272 @@
+/*
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    IMPORT MODULES / SUBWORKFLOWS / FUNCTIONS
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+*/
+
+
+include { WAKHAN_HAPCORRECT                             } from '../../modules/local/WAKHAN_HAPCORRECT.nf'
+include { HAPLOTAG                                      } from '../../modules/local/HAPLOTAG.nf'
+include { DEEPSOMATIC_LUMOS                             } from '../../modules/local/DEEPSOMATIC_LUMOS.nf'
+include { SEVERUS                                       } from '../../modules/local/SEVERUS.nf'
+include { WAKHAN_CNA                                    } from '../../modules/local/WAKHAN_CNA.nf'
+include { WAKHAN_CNA_new                                } from '../../modules/local/WAKHAN_CNA_new.nf'
+include { ANNOTATE_VARIANTS                             } from '../../modules/local/ANNOTATE_VARIANTS.nf'
+include { ANNOTATE_SOMATIC                              } from '../../modules/local/ANNOTATE_SOMATIC.nf'
+include { FILTER_SMALL_VAR                              } from '../../modules/local/FILTER_SMALL_VAR.nf'
+include { FILTER_SMALL_SOMATIC                          } from '../../modules/local/FILTER_SMALL_SOMATIC.nf'
+include { SVPACK                                        } from '../../modules/local/SVPACK.nf'
+include { ANNOTATE_SV_VEP                               } from '../../modules/local/ANNOTATE_SV_VEP.nf'
+include { FILTER_SV                                     } from '../../modules/local/FILTER_SV.nf'
+include { FILTER_CNV                                    } from '../../modules/local/FILTER_CNV.nf'
+
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    CREATE CHANNELS FOR INPUT PARAMETERS
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+*/
+
+// FastA reference
+ch_fasta_reference = params.fasta
+    ? Channel.fromPath("${params.fasta}*", checkIfExists: true).collect()
+    : Channel.empty()
+
+// Vep cache
+ch_vep_cache = params.vep_cache
+    ? Channel.fromPath(params.vep_cache, checkIfExists: true).collect()
+    : Channel.empty()
+
+// Gene regions
+ch_gene_regions = params.gene_regions
+    ? Channel.fromPath("${params.gene_regions}*", checkIfExists: true).collect()
+    : Channel.empty()
+
+// SV regions
+ch_sv_regions = params.sv_regions
+    ? Channel.fromPath("${params.sv_regions}*", checkIfExists: true).collect()
+    : Channel.empty()
+
+// Cytobands
+ch_cytobands = params.cytobands
+    ? Channel.fromPath("${params.cytobands}*", checkIfExists: true).collect()
+    : []
+
+// Custom annotation VCF
+ch_custom_annotation_vcf = params.custom_annotation_vcf
+    ? Channel.fromPath("${params.custom_annotation_vcf}*", checkIfExists: true).collect()
+    : []
+
+// SV Insertion filter BED file
+ch_sv_insertion_filter = params.sv_insertion_filter
+    ? Channel.fromPath("${params.sv_insertion_filter}*", checkIfExists: true).collect()
+    : []
+
+   custom_annotations = '/storage1/fs1/timley/Active/aml_ppg/tmp/abelhj/spencerlab/cle-chromoseq/assets/data/blood_cancer_files/chromoseq_custom_annotations.vcf.gz'
+    chromoseq_genes = '/storage1/fs1/timley/Active/aml_ppg/tmp/abelhj/spencerlab/cle-chromoseq/assets/data/blood_cancer_files/chromoseq_genes.bed.gz'
+    chromoseq_hotspots = '/storage1/fs1/timley/Active/aml_ppg/tmp/abelhj/spencerlab/cle-chromoseq/assets/data/blood_cancer_files/chromoseq_hotspot.vcf.gz'
+    chromoseq_sv_genes = '/storage1/fs1/timley/Active/aml_ppg/tmp/abelhj/spencerlab/cle-chromoseq/assets/data/blood_cancer_files/chromoseq_sv_genes.bed.gz'
+    bnd_ins = '/storage1/fs1/timley/Active/aml_ppg/tmp/abelhj/spencerlab/cle-chromoseq/assets/data/BND_INS_Filter.bed.gz'
+    cytobands = '/storage1/fs1/timley/Active/aml_ppg/tmp/abelhj/spencerlab/cle-chromoseq/assets/data/hg38.cytoBandIdeo.bed.gz'
+  
+    severus_pon = '/storage2/fs1/dspencer/Active/spencerlab/abelhj/pacbio/Severus/pon/PoN_1000G_hg38.tsv.gz'
+    trf = '/storage2/fs1/dspencer/Active/spencerlab/abelhj/pacbio/Severus/vntrs/human_GRCh38_no_alt_analysis_set.trf.bed.gz'
+    chromoseq_genes_cnv = '/storage2/fs1/dspencer/Active/spencerlab/abelhj/Wakhan/src/annotations/chromoseq.gene_bodies.bed'
+
+    chromoseq_recurrent_sv = '/storage1/fs1/timley/Active/aml_ppg/tmp/abelhj/spencerlab/cle-chromoseq/assets/data/blood_cancer_files/chromoseq_recurrent_sv.txt'
+    centromeres = '/storage2/fs1/dspencer/Active/spencerlab/abelhj/pacbio/ball/cnv_filter/grch38.cen_coord.curated.bed'
+
+// Report SV targets
+ch_report_sv_targets = params.report_sv_targets
+    ? Channel.fromPath(params.report_sv_targets, checkIfExists: true).collect()
+    : Channel.empty()
+
+// Report specification
+ch_report_specifications = params.report_specifications
+    ? Channel.fromPath(params.report_specifications, checkIfExists: true).collect()
+    : Channel.empty()
+
+// error out if update_variant_database is true but neither
+// variant_database_file nor variant_database_config are present
+if (params.update_variant_database && !params.variant_database_file && !params.variant_database_config) {
+    error("params.update_variant_database is set to true, but params.variant_database_file and params.variant_database_config are both falsy. Please either set params.update_variant_database to false or configure one of the other variables.")
+}
+
+// Variant database file. This will be used instead of variant_database_config
+// if present, so configure it as long as it is truthy. Do not check that it
+// exists, as the pipeline will create a fresh database if it does not
+ch_variant_database_file = []
+if (params.update_variant_database && params.variant_database_file) {
+    ch_variant_database_file = Channel.fromPath(params.variant_database_file, checkIfExists: false).collect()
+}
+
+// Variant database config file
+// Only check for this if variant_database_file is falsy, so the default
+// pipeline can remain configured with it even if it is not there, but
+// will use variant_database_file
+ch_variant_database_config = []
+if (params.update_variant_database && !params.variant_database_file) {
+    ch_variant_database_config = Channel.fromPath(params.variant_database_config, checkIfExists: true).collect()
+}
+
+/*
+========================================================================================
+    SUBWORKFLOW TO ANALYZE DATA
+========================================================================================
+*/
+
+workflow SAMPLE_ANALYSIS {
+
+    take:
+    ch_dragen_files // channel: [ meta, path(dragen/*) ]
+
+    main:
+    ch_versions = Channel.empty()
+
+    // If sample sex information is missing, attempt to get from metric files
+    ch_dragen_files = ch_dragen_files
+                        .map{
+                            meta, files ->
+                                def new_meta = meta.clone()
+                                if (! new_meta.containsKey('sex')) {
+                                    new_meta['sex'] = getSampleSex(files)
+                                }
+                            [ new_meta, files]
+                        }
+
+    //
+    // MODULE: Get analysis coverage metrics
+    //
+    COVERAGE_ANALYSIS (
+        ch_dragen_files,
+        ch_fasta_reference,
+        ch_gene_regions,
+        ch_sv_regions
+    )
+    ch_versions = ch_versions.mix(COVERAGE_ANALYSIS.out.versions)
+
+    //
+    // MODULE: Merge small and SV variants and apply filtering
+    //
+    MERGE_AND_FILTER_VARIANTS (
+        ch_dragen_files,
+        ch_gene_regions
+    )
+    ch_versions = ch_versions.mix(MERGE_AND_FILTER_VARIANTS.out.versions)
+
+    //
+    // MODULE: Annotate small variants
+    //
+    ANNOTATE_VARIANTS (
+        MERGE_AND_FILTER_VARIANTS.out.vcf,
+        ch_fasta_reference,
+        ch_vep_cache,
+        ch_cytobands,
+        ch_custom_annotation_vcf
+    )
+    ch_versions = ch_versions.mix(ANNOTATE_VARIANTS.out.versions)
+
+    //
+    // MODULE: Filter and merge CNV variants
+    //
+    FILTER_CNV_VARIANTS (
+        ch_dragen_files,
+        ch_cytobands
+    )
+    ch_versions = ch_versions.mix(FILTER_CNV_VARIANTS.out.versions)
+
+    //
+    // MODULE: Annotate CNV variants
+    //
+    ANNOTATE_CNV_VARIANTS (
+        FILTER_CNV_VARIANTS.out.vcf,
+        ch_fasta_reference,
+        ch_vep_cache,
+        ch_cytobands
+    )
+    ch_versions = ch_versions.mix(ANNOTATE_CNV_VARIANTS.out.versions)
+
+    //
+    // MODULE: Annotate SV variants
+    //
+    ANNOTATE_SV_VARIANTS (
+        ch_dragen_files,
+        ch_fasta_reference,
+        ch_vep_cache,
+        ch_sv_regions.ifEmpty([]),
+        ch_cytobands,
+        ch_sv_insertion_filter
+    )
+    ch_versions = ch_versions.mix(ANNOTATE_SV_VARIANTS.out.versions)
+
+    //
+    // MODULE: Filter SV variants
+    //
+    FILTER_SV_VARIANTS (
+        ANNOTATE_SV_VARIANTS.out.vcf,
+        ch_report_sv_targets,
+        ch_sv_regions.ifEmpty([])
+    )
+    ch_versions = ch_versions.mix(FILTER_SV_VARIANTS.out.versions)
+
+    //
+    // MODULE: Estimate haplotect contamination
+    //
+    ESTIMATE_HAPLOTECT_CONTAMINATION (
+        ch_dragen_files,
+        ch_fasta_reference,
+        ch_haplotect_file
+    )
+    ch_versions = ch_versions.mix(ESTIMATE_HAPLOTECT_CONTAMINATION.out.versions)
+
+    ch_analysis_files = ch_dragen_files
+                            .mix(
+                                COVERAGE_ANALYSIS.out.report,
+                                ANNOTATE_VARIANTS.out.vcf,
+                                ANNOTATE_CNV_VARIANTS.out.vcf,
+                                FILTER_SV_VARIANTS.out.vcf,
+                                ESTIMATE_HAPLOTECT_CONTAMINATION.out.out_file
+                            )
+                            .groupTuple(size: 8, remainder: true)
+                            .map { meta, files -> [ meta, files.flatten() ] }
+
+    //
+    // MODULE: Create reports for each sample
+    //
+    CREATE_SAMPLE_REPORT (
+        ch_analysis_files,
+        ch_fasta_reference,
+        ch_report_sv_targets.ifEmpty([]),
+        ch_report_specifications
+    )
+    ch_versions = ch_versions.mix(CREATE_SAMPLE_REPORT.out.versions)
+
+    //
+    // MODULE: Create CNA qc report
+    //
+    CREATE_CNAQC_REPORT (
+        CREATE_SAMPLE_REPORT.out.reports.join(ch_dragen_files)
+    )
+    ch_versions = ch_versions.mix(CREATE_CNAQC_REPORT.out.versions)
+
+    //
+    // MODULE: Create final summary reports
+    //
+    CREATE_SUMMARY_REPORTS (
+        CREATE_SAMPLE_REPORT.out.json_report.collect()
+    )
+    ch_versions = ch_versions.mix(CREATE_SUMMARY_REPORTS.out.versions)
+
+    //
+    // MODULE: Update variant database if requested
+    //
+    UPDATE_VARIANTDB (
+        CREATE_SAMPLE_REPORT.out.json_report.collect(),
+        ch_variant_database_file,
+        ch_variant_database_config
+    )
+    ch_versions = ch_versions.mix(UPDATE_VARIANTDB.out.versions)
+
+    emit:
+    versions = ch_versions  // channel: [ path(file) ]
+
+}

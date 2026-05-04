@@ -1,0 +1,352 @@
+/*
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    VALIDATE INPUTS
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+*/
+
+def summary_params = NfcoreSchema.paramsSummaryMap(workflow, params)
+
+// Validate input parameters
+WorkflowWgsnano.initialise(params, log)
+
+// TODO nf-core: Add all file path parameters for the pipeline to the list below
+// Check input path parameters to see if they exist
+def checkPathParamList = [ params.input, params.multiqc_config, params.fasta ]
+for (param in checkPathParamList) { if (param) { file(param, checkIfExists: true) } }
+
+// Check mandatory parameters
+if (params.input) { ch_input = file(params.input) } else { exit 1, 'Input samplesheet not specified!' }
+/*
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    CONFIG FILES
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+*/
+
+ch_multiqc_config          = Channel.fromPath("$projectDir/assets/multiqc_config.yml", checkIfExists: true)
+ch_multiqc_custom_config   = params.multiqc_config ? Channel.fromPath( params.multiqc_config, checkIfExists: true ) : Channel.empty()
+ch_multiqc_logo            = params.multiqc_logo   ? Channel.fromPath( params.multiqc_logo, checkIfExists: true ) : Channel.empty()
+ch_multiqc_custom_methods_description = params.multiqc_methods_description ? file(params.multiqc_methods_description, checkIfExists: true) : file("$projectDir/assets/methods_description_template.yml", checkIfExists: true)
+
+/*
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    IMPORT LOCAL MODULES/SUBWORKFLOWS
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+*/
+
+//
+// SUBWORKFLOW: Consisting of a mix of local and nf-core/modules
+//
+include { INPUT_CHECK } from '../subworkflows/local/input_check'
+
+
+/*
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    IMPORT MODULES / SUBWORKFLOWS / FUNCTIONS
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+*/
+
+include { CUSTOM_DUMPSOFTWAREVERSIONS                   } from '../modules/nf-core/custom/dumpsoftwareversions/main'
+include { MULTIQC                                       } from '../modules/local/MULTIQC'
+include { WAKHAN_HAPCORRECT                             } from '../modules/local/WAKHAN_HAPCORRECT.nf'
+include { HAPLOTAG                                      } from '../modules/local/HAPLOTAG.nf'
+include { DEEPSOMATIC_LUMOS                             } from '../modules/local/DEEPSOMATIC_LUMOS.nf'
+include { SEVERUS                                       } from '../modules/local/SEVERUS.nf'
+include { WAKHAN_CNA                                    } from '../modules/local/WAKHAN_CNA.nf'
+include { WAKHAN_CNA_new                                } from '../modules/local/WAKHAN_CNA_new.nf'
+include { ANNOTATE_VARIANTS                             } from '../modules/local/ANNOTATE_VARIANTS.nf'
+include { ANNOTATE_SOMATIC                              } from '../modules/local/ANNOTATE_SOMATIC.nf'
+include { FILTER_SMALL_VAR                              } from '../modules/local/FILTER_SMALL_VAR.nf'
+include { FILTER_SMALL_SOMATIC                          } from '../modules/local/FILTER_SMALL_SOMATIC.nf'
+include { SVPACK                                        } from '../modules/local/SVPACK.nf'
+include { ANNOTATE_SV_VEP                               } from '../modules/local/ANNOTATE_SV_VEP.nf'
+include { FILTER_SV                                     } from '../modules/local/FILTER_SV.nf'
+include { FILTER_CNV                                    } from '../modules/local/FILTER_CNV.nf'
+
+/*
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    CREATE CHANNELS FOR INPUT PARAMETERS
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+*/
+
+// FastA reference
+ch_fasta_reference = params.fasta
+    ? Channel.fromPath("${params.fasta}*", checkIfExists: true).collect()
+    : Channel.empty()
+
+// Vep cache
+ch_vep_cache = params.vep_cache
+    ? Channel.fromPath(params.vep_cache, checkIfExists: true).collect()
+    : Channel.empty()
+
+// Gene regions
+ch_gene_regions = params.gene_regions
+    ? Channel.fromPath("${params.gene_regions}*", checkIfExists: true).collect()
+    : Channel.empty()
+
+// SV regions
+ch_sv_regions = params.sv_regions
+    ? Channel.fromPath("${params.sv_regions}*", checkIfExists: true).collect()
+    : Channel.empty()
+
+// Cytobands
+ch_cytobands = params.cytobands
+    ? Channel.fromPath("${params.cytobands}*", checkIfExists: true).collect()
+    : []
+
+// Custom annotation VCF
+ch_custom_annotation_vcf = params.custom_annotation_vcf
+    ? Channel.fromPath("${params.custom_annotation_vcf}*", checkIfExists: true).collect()
+    : []
+
+// SV Insertion filter BED file
+ch_sv_insertion_filter = params.sv_insertion_filter
+    ? Channel.fromPath("${params.sv_insertion_filter}*", checkIfExists: true).collect()
+    : []
+
+// Chromoseq_hotspots
+ch_hotspots = params.chromoseq_hotspots
+    ? Channel.fromPath("${params.chromoseq_hotspots}*", checkIfExists: true).collect()
+    : []
+
+// Chromoseq_hotspots
+ch_hotspots = params.chromoseq_hotspots
+    ? Channel.fromPath("${params.chromoseq_hotspots}*", checkIfExists: true).collect()
+    : []
+
+ch_severus_pon = params.severus_pon
+    ? Channel.fromPath("${params.severus_pon}*", checkIfExists: true).collect()
+    : []
+
+ch_trf = params.trf
+    ? Channel.fromPath("${params.trf}*", checkIfExists: true).collect()
+    : []
+
+ch_genes_cnv = params.chromoseq_genes_cnv
+    ? Channel.fromPath("${params.chromoseq_genes_cnv}*", checkIfExists: true).collect()
+    : []
+
+ch_recurrent_sv = params.chromoseq_recurrent_sv
+    ? Channel.fromPath("${params.chromoseq_recurrent_sv}*", checkIfExists: true).collect()
+    : []
+  
+ch_centromeres = params.centromeres
+    ? Channel.fromPath("${params.centromeres}*", checkIfExists: true).collect()
+    : []
+
+// Report SV targets
+ch_report_sv_targets = params.report_sv_targets
+    ? Channel.fromPath(params.report_sv_targets, checkIfExists: true).collect()
+    : Channel.empty()
+
+
+// Parse CSV files from PARSE_INPUT_SAMPLESHEET for each sample into 'meta'
+
+def generateMetaFromCsv(csv_file) {
+    def lines = csv_file.text.readLines()
+    def headers = lines[0].split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/)*.replaceAll(/^"|"$/, '')
+    return lines.drop(1).collect { line ->
+        def fields = line.split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/)*.replaceAll(/^"|"$/, '')
+        [headers, fields].transpose().collectEntries { k, v -> v ? [(k): v] : [:] }
+    }.findAll { it }
+}
+
+
+/*
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    RUN MAIN WORKFLOW
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+*/
+
+// Info required for completion email and summary
+def multiqc_report = []
+
+workflow WGSNANO_ANALYSIS {
+
+    ch_versions = Channel.empty()
+
+    //
+    // SUBWORKFLOW: Read in samplesheet, validate and stage input files
+    //
+
+      INPUT_CHECK (
+          ch_input
+      )
+      ch_versions = ch_versions.mix(INPUT_CHECK.out.versions)
+
+}
+        //
+        // SUBWORKFLOW: Perform QC, variant filtering, contamination detection, etc.
+        //
+//        SAMPLE_ANALYSIS (
+//            DRAGEN_ALIGNMENT.out.dragen_output.mix(
+//                PARSE_INPUT_SAMPLESHEET.out.samples_to_summarize
+//                                .map{ generateMetaFromCsv(it) }
+//                                .flatten()
+//                                .filter{ it.dragen_path }
+//                                .map{ [ it, it.dragen_path ? file("${it.dragen_path}/*") : [] ] }
+//            )
+//        )
+//        ch_versions = ch_versions.mix(SAMPLE_ANALYSIS.out.versions)
+//    }
+//    
+//
+//      ch_input_files = Channel.fromPath(params.input_csv)
+//        // Parse the file content as CSV, assuming it has a header
+//        .splitCsv(header: true)
+//        // Map each row into a tuple, converting file paths to Nextflow file objects
+//        .map { row ->
+//            tuple(
+//                row.sampleId,
+//                file(row.read1),
+//                file(row.read2)
+//            )
+//        }
+
+
+/*      ch_input_files = INPUT_CHECK.out.input_dir
+          .map{ generateMetaFromCsv(it) }
+          .flatten()
+          .filter( it.input_dir }
+          .map{ [ it, it.input_dir ] } */
+//         
+//        .flatMap { meta, input_dir -> 
+//            def input_dir = []
+//            if (file(bam_path).isDirectory()) {
+//                bam_files = file("${bam_path}/*.bam")
+//            } else if (bam_path.endsWith('.bam')) {
+//                bam_files = [file(bam_path)]
+//            }
+//            bam_files.collect { [[sample: meta.sample], it] }  // Create a list of [meta, file] pairs
+//        }
+//        .groupTuple(by: 0) // group bams by meta (i.e sample) which is zero-indexed
+//        // .dump(tag: 'basecall_sample', pretty: true)
+//        .set { ch_input_files } // set channel name
+
+
+
+
+//  ch_annotate_input = WAKHAN_HAPCORRECT.out.rephased_vcf.mix(WAKHAN_HAPCORRECT.out.rephased_vcf_tbi).groupTuple(size:2).map{ meta, files -> [ meta, files.flatten() ]}
+//  //MODULE: ANNOTATE_VARIANTS
+//  //
+//    ANNOTATE_VARIANTS (
+//      ch_input_files,
+//      ch_fasta_reference,
+//      ch_vep_cache,
+//      ch_cytobands,
+//      ch_custom_annotation_vcf
+//    )
+//
+//
+//    ANNOTATE_SOMATIC (
+//      ch_input_files,
+//      ch_fasta_reference,
+//      ch_vep_cache,
+//      ch_cytobands,
+//      ch_custom_annotation_vcf
+//   )
+//   ch_versions = ch_versions.mix(ANNOTATE_VARIANTS.out.versions)
+//
+//
+//   SEVERUS(
+//     ch_input_files,
+//     ch_fasta_reference,
+//     ch_trf,
+//     ch_severus_pon
+//   )
+//   ch_versions = ch_versions.mix(SEVERUS.out.versions)
+//
+//    WAKHAN_CNA_new(
+//        //SEVERUS.out.severus_vcf,
+//        ch_input_files,
+//        ch_fasta_reference,
+//        ch_genes_cnv
+//      )
+//   ch_versions = ch_versions.mix(WAKHAN_CNA_new.out.versions)
+//
+//
+//   SVPACK(
+//     ch_input_files
+//   )
+//   ch_versions = ch_versions.mix(SVPACK.out.versions)
+//
+//   ANNOTATE_SV_VEP(
+//       ch_input_files,
+//       ch_fasta_reference,
+//       ch_vep_cache,
+//       ch_cytobands,
+//       ch_sv_regions
+//    )
+
+/*    ch_filter_input = SVPACK.out.vcf.mix(ANNOTATE_SV_VEP.out.vcf).groupTuple(size:2).map{ meta, files -> [ meta, files.flatten() ]}
+    FILTER_SV(
+       //ch_filter_input,
+       ch_input_files,
+       ch_sv_regions,
+       ch_gene_regions,
+       ch_recurrent_sv,
+       ch_sv_insertion_filter
+    )
+    ch_versions = ch_versions.mix(FILTER_SV.out.versions)
+
+    FILTER_CNV(
+        //WAKHAN_CNA.out.wakhan_output,
+        ch_input_files,
+        ch_sv_regions,
+        ch_gene_regions,
+        ch_cytobands,
+        ch_centromeres
+    )
+    ch_versions = ch_versions.mix(FILTER_CNV.out.versions)    
+
+
+
+
+    CUSTOM_DUMPSOFTWAREVERSIONS (
+        ch_versions.unique().collectFile(name: 'collated_versions.yml')
+    )
+
+    //
+    // MODULE: MultiQC
+    //
+    workflow_summary    = WorkflowWgsnano.paramsSummaryMultiqc(workflow, summary_params)
+    ch_workflow_summary = Channel.value(workflow_summary)
+
+    methods_description    = WorkflowWgsnano.methodsDescriptionText(workflow, ch_multiqc_custom_methods_description)
+    ch_methods_description = Channel.value(methods_description)
+
+    ch_multiqc_files = Channel.empty()
+    ch_multiqc_files = ch_multiqc_files.mix(ch_workflow_summary.collectFile(name: 'workflow_summary_mqc.yaml'))
+    ch_multiqc_files = ch_multiqc_files.mix(ch_methods_description.collectFile(name: 'methods_description_mqc.yaml'))
+    ch_multiqc_files = ch_multiqc_files.mix(CUSTOM_DUMPSOFTWAREVERSIONS.out.mqc_yml.collect())
+
+
+    MULTIQC (
+        ch_multiqc_files.collect(),
+        ch_multiqc_config.toList(),
+        ch_multiqc_custom_config.toList(),
+        ch_multiqc_logo.toList()
+    )
+    multiqc_report = MULTIQC.out.report.toList() */
+}
+
+/*
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    COMPLETION EMAIL AND SUMMARY
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+*/
+
+workflow.onComplete {
+    if (params.email || params.email_on_fail) {
+        NfcoreTemplate.email(workflow, params, summary_params, projectDir, log, multiqc_report)
+    }
+    NfcoreTemplate.summary(workflow, params, log)
+    if (params.hook_url) {
+        NfcoreTemplate.IM_notification(workflow, params, summary_params, projectDir, log)
+    }
+}
+
+/*
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    THE END
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+*/
